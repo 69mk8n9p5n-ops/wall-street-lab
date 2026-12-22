@@ -29,7 +29,7 @@ function createRoom(game) {
 function publicRoom(r) {
   return {
     code:r.code, game:r.game, started:r.started, ended:r.ended, round:r.round,
-    news:r.news, sharePrice:r.sharePrice, prices:r.prices, history:r.history.slice(-8),
+    news:r.news, sharePrice:r.sharePrice, prices:r.prices, history:r.history.slice(-8), log:r.log,
     players:Object.values(r.players).map(p=>({id:p.id,name:p.name,cash:p.cash,portfolio:p.portfolio,netWorth:netWorth(r,p),joinedAt:p.joinedAt})).sort((a,b)=>b.netWorth-a.netWorth)
   };
 }
@@ -39,7 +39,30 @@ function netWorth(r,p) {
 }
 function emitRoom(r) { io.to(r.code).emit("state", publicRoom(r)); }
 function addHistory(r, msg) { r.history.push({time:new Date().toLocaleTimeString("tr-TR"),msg}); }
+// Big Investment Race: yüzdeler, piyasa talebi, senaryo geçmişi ve gizli plan
+const ASSETS=["HISSE","ALTIN","TAHVIL","FON","NAKIT"];
+const cleanPct = v => Number.isFinite(Number(v)) ? Math.min(500,Math.max(-90,Number(v))) : 0;
+const cleanChanges = c => Object.fromEntries(ASSETS.map(k=>[k,cleanPct(c?.[k])]));
+// Talep etkisi: son turdan beri net alım tutarı / oyuncuların toplam başlangıç sermayesi x güç (en fazla ±%10)
+function demandPct(r,key,power) {
+  const capital=Object.keys(r.players).length*1000000;
+  if(key==="NAKIT"||!capital) return 0;
+  return Math.round(Math.min(10,Math.max(-10,(r.flow?.[key]||0)/capital*power))*100)/100;
+}
+function publishRace(r,text,changes,demand) {
+  const power=[0,10,20].includes(Number(demand))?Number(demand):10;
+  const news=cleanChanges(changes), rows={};
+  for(const key of Object.keys(r.prices)) {
+    const before=r.prices[key], d=demandPct(r,key,power);
+    r.prices[key]=Math.max(1,Math.round(before*(1+news[key]/100)*(1+d/100)*100)/100);
+    rows[key]={news:news[key],demand:d,before,after:r.prices[key]};
+  }
+  r.round++; r.news=String(text||"Piyasa güncellendi.").slice(0,240); r.flow={};
+  r.log=[...(r.log||[]),{round:r.round,news:r.news,rows}].slice(-30);
+  addHistory(r,r.news);
+}
 function initGame(r) {
+  r.log=[]; r.flow={};
   if (r.game==="ipo") {
     r.sharePrice=10; r.ipoPrice=10; r.companyCash=0; r.fee=0.03; r.totalShares=1000000;
     r.company="Nova Teknoloji"; r.news="Nova Teknoloji halka arzı başladı. İzahnameyi inceleyin.";
@@ -84,16 +107,11 @@ io.on("connection", socket => {
     const r=rooms[socket.data.room]; if(!r||!socket.data.admin||pin!==ADMIN_PIN) return cb({ok:false,error:"Yetki yok."});
     initGame(r); r.started=true; r.ended=false; r.round=1; addHistory(r,"Oyun başladı."); emitRoom(r); cb({ok:true});
   });
-  socket.on("marketNews", ({pin,text,changes}, cb=()=>{}) => {
+  socket.on("marketNews", ({pin,text,changes,demand}, cb=()=>{}) => {
     const r=rooms[socket.data.room]; if(!r||!socket.data.admin||pin!==ADMIN_PIN) return cb({ok:false,error:"Yetki yok."});
     if(!r.started||r.ended) return cb({ok:false,error:"Oyun aktif değil."});
+    if(r.game==="race") { publishRace(r,text,changes,demand); emitRoom(r); return cb({ok:true}); }
     r.round++; r.news=String(text||"Piyasa güncellendi.").slice(0,240);
-    if(r.game==="race" && changes) {
-      for(const key of Object.keys(r.prices)) {
-        const pct=Number(changes[key]||0);
-        r.prices[key]=Math.max(1,Math.round(r.prices[key]*(1+pct/100)*100)/100);
-      }
-    }
     if(r.game==="ipo" && Number.isFinite(Number(changes?.IPO))) r.sharePrice=Math.max(1,Math.round(r.sharePrice*(1+Number(changes.IPO)/100)*100)/100);
     addHistory(r,r.news); emitRoom(r); cb({ok:true});
   });
@@ -109,11 +127,31 @@ io.on("connection", socket => {
       else { if(amount>p.shares) return cb({ok:false,error:"Yeterli hisseniz yok."}); p.shares-=amount; p.cash+=cost; }
     } else {
       if(!Object.hasOwn(r.prices,asset)||!["buy","sell"].includes(action)) return cb({ok:false,error:"Geçersiz varlık."});
-      const price=r.prices[asset], cost=amount*price, units=p.portfolio[asset]||0;
+      const price=r.prices[asset], cost=amount*price, units=p.portfolio[asset]||0, had=p.cash;
       if(action==="buy") { if(cost>p.cash) return cb({ok:false,error:"Yetersiz nakit."}); p.cash-=cost; p.portfolio[asset]=units+amount; }
       else { if(amount>units) return cb({ok:false,error:"Yeterli varlığınız yok."}); p.portfolio[asset]=units-amount; p.cash+=cost; }
+      r.flow=r.flow||{}; r.flow[asset]=(r.flow[asset]||0)+(had-p.cash);
     }
     emitRoom(r); cb({ok:true});
+  });
+  // Gizli senaryo planı yalnızca yönetici ekranına gönderilir; oyunculara giden "state" içinde yoktur.
+  const adminRoom = pin => { const r=rooms[socket.data.room]; return r&&r.game==="race"&&socket.data.admin&&pin===ADMIN_PIN?r:null; };
+  socket.on("planGet", ({pin}={}, cb=()=>{}) => { const r=adminRoom(pin); cb(r?{ok:true,plan:r.plan||[]}:{ok:false,error:"Yetki yok."}); });
+  socket.on("planAdd", ({pin,text,changes}={}, cb=()=>{}) => {
+    const r=adminRoom(pin); if(!r) return cb({ok:false,error:"Yetki yok."});
+    r.plan=r.plan||[]; if(r.plan.length>=20) return cb({ok:false,error:"En fazla 20 senaryo planlanabilir."});
+    r.plan.push({id:newToken().slice(0,8),text:String(text||"Piyasa güncellendi.").slice(0,240),changes:cleanChanges(changes)});
+    cb({ok:true,plan:r.plan});
+  });
+  socket.on("planRemove", ({pin,id}={}, cb=()=>{}) => {
+    const r=adminRoom(pin); if(!r) return cb({ok:false,error:"Yetki yok."});
+    r.plan=(r.plan||[]).filter(x=>x.id!==id); cb({ok:true,plan:r.plan});
+  });
+  socket.on("planPublish", ({pin,id,demand}={}, cb=()=>{}) => {
+    const r=adminRoom(pin); if(!r) return cb({ok:false,error:"Yetki yok."});
+    if(!r.started||r.ended) return cb({ok:false,error:"Oyun aktif değil."});
+    const item=(r.plan||[]).find(x=>x.id===id); if(!item) return cb({ok:false,error:"Bu senaryo planda yok."});
+    r.plan=r.plan.filter(x=>x!==item); publishRace(r,item.text,item.changes,demand); emitRoom(r); cb({ok:true,plan:r.plan});
   });
   socket.on("endGame", ({pin}, cb=()=>{}) => {
     const r=rooms[socket.data.room]; if(!r||!socket.data.admin||pin!==ADMIN_PIN) return cb({ok:false,error:"Yetki yok."});
